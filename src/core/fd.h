@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <unistd.h>
 #include <utility>
 
@@ -21,7 +22,6 @@ public:
     int get() const { return fd_; }
     bool valid() const { return fd_ >= 0; }
     explicit operator bool() const { return valid(); }
-    int release() { return std::exchange(fd_, -1); }
     void reset(int fd = -1) {
         if (fd_ >= 0) ::close(fd_);
         fd_ = fd;
@@ -30,5 +30,22 @@ public:
 private:
     int fd_ = -1;
 };
+
+UniqueFd needed(int fd, const char* what);
+
+UniqueFd event_handle();
+inline void wake(int fd) {
+    uint64_t one = 1;
+    ssize_t ignored = ::write(fd, &one, sizeof one);
+    (void)ignored;
+}
+
+// Takes everything a non-blocking descriptor holds. The buffer has room for an inotify record: one that does not fit
+// stays queued, and the descriptor readable, for ever.
+inline void drain(int fd) {
+    char buf[4096];
+    while (::read(fd, buf, sizeof buf) > 0) {
+    }
+}
 
 }

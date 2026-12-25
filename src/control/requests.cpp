@@ -1,62 +1,87 @@
 #include "control/requests.h"
 
 #include <algorithm>
+#include <functional>
+#include <string_view>
 
 namespace tto {
 
-Leases::Outcome Leases::subscribe(const Peer& to, int seconds, Nanos now, bool touches, bool status, bool plain) {
+std::string Wants::text() const { return std::string(touches && status ? "all" : touches ? "touches" : "status") + (plain ? " plain" : ""); }
+
+Leases::Outcome Leases::subscribe(const Address& to, int seconds, Nanos now, Wants wants) {
+    const Lease lease{to, now + Nanos(seconds) * kSec, wants};
     for (auto& l : leases_) {
-        if (l.peer == to) {
-            l.until = now + Nanos(seconds) * kSec;
-            l.touches = touches;
-            l.status = status;
-            l.plain = plain;
-            return Outcome::renewed;
-        }
+        if (l.to != to) continue;
+        l = lease;
+        return Outcome::renewed;
     }
     if (leases_.size() >= kMaxLeases) return Outcome::full;
-    leases_.push_back(Lease{to, now + Nanos(seconds) * kSec, touches, status, plain});
+    leases_.push_back(lease);
     return Outcome::added;
 }
 
-bool Leases::unsubscribe(const Peer& to) {
-    auto it = std::find_if(leases_.begin(), leases_.end(), [&](const Lease& l) { return l.peer == to; });
-    if (it == leases_.end()) return false;
-    leases_.erase(it);
-    return true;
+const Lease* Leases::find(const Address& to) const {
+    auto l = std::find_if(leases_.begin(), leases_.end(), [&](const Lease& x) { return x.to == to; });
+    return l == leases_.end() ? nullptr : &*l;
 }
 
-std::vector<Peer> Leases::expire(Nanos now) {
-    std::vector<Peer> ended;
-    for (auto it = leases_.begin(); it != leases_.end();) {
-        if (it->until > now) {
-            ++it;
-            continue;
-        }
-        ended.push_back(it->peer);
-        it = leases_.erase(it);
-    }
-    return ended;
+namespace {
+
+size_t hash_of(const std::vector<uint8_t>& bytes) {
+    return std::hash<std::string_view>()(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+}
+
+template <typename Pred>
+std::vector<Lease> take_out(std::vector<Lease>& leases, Pred ends) {
+    auto from = std::stable_partition(leases.begin(), leases.end(), [&](const Lease& l) { return !ends(l); });
+    std::vector<Lease> out(from, leases.end());
+    leases.erase(from, leases.end());
+    return out;
+}
+
+}
+
+bool Leases::unsubscribe(const Address& to) {
+    return !take_out(leases_, [&](const Lease& l) { return l.to == to; }).empty();
+}
+
+std::vector<Lease> Leases::expire(Nanos now) {
+    return take_out(leases_, [&](const Lease& l) { return l.until <= now; });
+}
+
+std::vector<Lease> Leases::end_of_host(const std::string& ip) {
+    return take_out(leases_, [&](const Lease& l) { return l.to.ip == ip; });
 }
 
 void KeptReplies::expire(Nanos now) {
-    while (!kept_.empty() && now - kept_.front().at > kKeepReplies) kept_.pop_front();
+    for (auto it = by_host_.begin(); it != by_host_.end();) {
+        auto& kept = it->second;
+        while (!kept.empty() && now - kept.front().at > kKeepReplies) kept.pop_front();
+        it = kept.empty() ? by_host_.erase(it) : std::next(it);
+    }
 }
 
-KeptReplies::Lookup KeptReplies::find(const Peer& p, int32_t seq, const std::vector<uint8_t>& command, Nanos now, const Kept** out) {
+KeptReplies::Lookup KeptReplies::find(const Address& from, int32_t seq, const std::vector<uint8_t>& command, Nanos now, Reply* out) {
     expire(now);
-    for (const auto& k : kept_) {
-        if (k.seq != seq || !(k.peer == p)) continue;
-        if (out) *out = &k;
-        return k.command == command ? Lookup::repeat : Lookup::conflict;
+    auto host = by_host_.find(from.ip);
+    if (host == by_host_.end()) return Lookup::none;
+    for (const auto& k : host->second) {
+        if (k.seq != seq || k.port != from.port) continue;
+        if (k.command != hash_of(command)) return Lookup::conflict;
+        *out = k.reply;
+        return Lookup::repeat;
     }
     return Lookup::none;
 }
 
-void KeptReplies::keep(const Peer& p, int32_t seq, std::vector<uint8_t> command, bool ok, std::string note, Nanos now) {
+void KeptReplies::keep(const Address& from, int32_t seq, const std::vector<uint8_t>& command, Reply reply, Nanos now) {
     expire(now);
-    kept_.push_back(Kept{p, seq, std::move(command), ok, std::move(note), now});
-    while (kept_.size() > kKeptReplies) kept_.pop_front();
+    auto& kept = by_host_[from.ip];
+    kept.push_back(Kept{from.port, seq, hash_of(command), std::move(reply), now});
+    while (kept.size() > kKeptReplies) kept.pop_front();
+    if (by_host_.size() <= kKeptHosts) return;
+    // with every host let in, made-up senders must not fill the memory: the one quiet for longest goes
+    by_host_.erase(std::min_element(by_host_.begin(), by_host_.end(), [](const auto& a, const auto& b) { return a.second.back().at < b.second.back().at; }));
 }
 
 }

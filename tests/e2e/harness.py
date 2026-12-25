@@ -1,12 +1,16 @@
 """Runs the daemon against virtual touchscreens and a receiver that subscribes like a real one."""
 
 import ctypes
+import json
 import os
 import random
+import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -14,21 +18,80 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import watch  # noqa: E402
+from uinput import TouchScreen  # noqa: E402
 
 BUILD = os.environ.get("TTO_BUILD", os.path.join(ROOT, "build"))
-RUN_DIR = os.environ.get("TTO_E2E_DIR", "/root/touch-to-osc-run/e2e")
+RUN_DIR = os.environ.get("TTO_E2E_DIR", os.path.join(BUILD, "e2e"))
 DAEMON_PORT = 19480
+OSC_API = 7
+# how long a restart, or a screen that comes or goes, may take
+RESTART = 20
 TEST_VENDOR = 0x7470
 SANITIZER_MARKS = ("ERROR: AddressSanitizer", "runtime error:", "LeakSanitizer", "WARNING: ThreadSanitizer")
+TESTS = []
+MEASURED = []
 
 
 class Failure(Exception):
     pass
 
 
+class GracePeriods:
+    """The kernel makes or lets go of an input device only after several of its grace periods, for one device after the other. One takes
+    milliseconds, or seconds while other programs keep the machine too busy, and then whatever waits for a screen has to wait longer."""
+
+    MEMBARRIER = {"x86_64": 324, "aarch64": 283}.get(os.uname().machine)
+    IN_A_ROW = 20
+
+    def __init__(self):
+        self.began, self.last = None, 0.0
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        libc = ctypes.CDLL(None)
+        while self.MEMBARRIER:
+            self.began = time.time()
+            # its global kind returns after one grace period
+            if libc.syscall(self.MEMBARRIER, 1, 0, 0) != 0:
+                return
+            self.last, self.began = time.time() - self.began, None
+            time.sleep(0.2)
+
+    def allowance(self):
+        began = self.began
+        return self.IN_A_ROW * max(self.last, time.time() - began if began else 0.0)
+
+
+KERNEL = GracePeriods()
+
+
+def test(slow=False, alone=False):
+    """Marks an end-to-end test. slow: waits more than 10 s, left out by --quick. alone: never runs beside another test."""
+    def wrap(fn):
+        fn.slow, fn.alone = slow, alone
+        TESTS.append(fn)
+        return fn
+
+    return wrap
+
+
 def check(cond, what):
     if not cond:
         raise Failure(what)
+
+
+def exit_code(proc, timeout=15, meanwhile=lambda: None):
+    """What a process ended with, or None if it did not end in time and was killed. The kernel ends one that still lets go of a screen
+    only once that is through."""
+    began = time.time()
+    while proc.poll() is None:
+        if time.time() - began > timeout + KERNEL.allowance():
+            proc.kill()
+            proc.wait()
+            return None
+        meanwhile()
+        time.sleep(0.005)
+    return proc.returncode
 
 
 class Msg:
@@ -108,13 +171,14 @@ class Receiver:
         return [m for m in items if (address is None or m.address == address) and (pred is None or pred(m))]
 
     def wait(self, address, pred=None, timeout=2.0, since=0, count=1):
-        deadline = time.time() + timeout
+        began = time.time()
         while True:
             found = self.all(since, address, pred)
             if len(found) >= count:
                 return found[count - 1] if count == 1 else found[:count]
-            if time.time() > deadline:
-                raise Failure("waited %.1f s for %d x %s, got %s" % (timeout, count, address, found))
+            waited = time.time() - began
+            if waited > timeout + KERNEL.allowance():
+                raise Failure("waited %.1f s for %d x %s, got %s" % (waited, count, address, found))
             time.sleep(0.005)
 
     def none(self, address, pred=None, during=0.5, since=None):
@@ -287,7 +351,7 @@ class Daemon:
         self.reports = []
         # a suite started in the background or under nohup hands down ignored signals, which the daemon would rightly leave ignored
         def default_signals():
-            for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
+            for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGCHLD):
                 signal.signal(sig, signal.SIG_IGN if sig in ignore else signal.SIG_DFL)
 
         self.proc = subprocess.Popen([binary or os.path.join(BUILD, "touch-to-osc"), "--config=" + self.config], stdout=self.log, stderr=subprocess.STDOUT,
@@ -316,12 +380,9 @@ class Daemon:
         if self.proc.poll() is None:
             self.proc.send_signal(signal.SIGCONT)
             self.proc.send_signal(sig)
-            try:
-                self.proc.wait(timeout)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
-                raise Failure("the daemon did not stop within %d s" % timeout)
+            began = time.time()
+            if exit_code(self.proc, timeout) is None:
+                raise Failure("the daemon did not stop within %d s" % (time.time() - began))
         if not self.log.closed:
             self.log.close()
             self.rc = self.proc.returncode
@@ -336,13 +397,44 @@ def sanitizer_marks(text):
     return [m for m in SANITIZER_MARKS if m in text]
 
 
-def run_tool(args, **kw):
-    """Run the daemon's binary as a command and fail on a sanitizer report in what it prints."""
-    kw.setdefault("timeout", 20)
-    out = subprocess.run([os.path.join(BUILD, "touch-to-osc")] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, **kw)
-    marks = sanitizer_marks(out.stdout)
-    check(not marks, "sanitizer report from touch-to-osc %s: %s" % (" ".join(args), out.stdout[-3000:]))
+def run_command(cmd, **kw):
+    """subprocess.run that fails the test when the daemon's binary, run as a command, prints a sanitizer report."""
+    out = subprocess.run(cmd, **kw)
+    text = out.stdout if isinstance(out.stdout, str) else (out.stdout or b"").decode("utf-8", "replace")
+    if any(os.path.basename(str(x)) == "touch-to-osc" for x in cmd) and sanitizer_marks(text):
+        raise Failure("sanitizer report from %s: %s" % (" ".join(str(x) for x in cmd), text[-3000:]))
     return out
+
+
+def run_tool(args, **kw):
+    """The daemon's binary run as a command: its exit code and everything it prints."""
+    kw.setdefault("timeout", 60)
+    return run_command([os.path.join(BUILD, "touch-to-osc")] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, **kw)
+
+
+class OpenFolder(tempfile.TemporaryDirectory):
+    """A folder every user can read, with the daemon's binary in it, for tests that run it without root's rights."""
+
+    AS_NOBODY = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups"]
+
+    def __init__(self):
+        super().__init__(prefix="tto-e2e-")
+        os.chmod(self.name, 0o755)
+        self.binary = self.path("touch-to-osc")
+        shutil.copy(os.path.join(BUILD, "touch-to-osc"), self.binary)
+        os.chmod(self.binary, 0o755)
+
+    def __enter__(self):
+        return self
+
+    def path(self, name):
+        return os.path.join(self.name, name)
+
+    def write(self, name, text, mode=0o644):
+        with open(self.path(name), "w") as f:
+            f.write(text)
+        os.chmod(self.path(name), mode)
+        return self.path(name)
 
 
 def test_product():
@@ -353,3 +445,196 @@ def device(product, **kw):
     d = {"id": "t", "usb": "%04x:%04x" % (TEST_VENDOR, product), "silence_ms": 0}
     d.update(kw)
     return d
+
+
+class Ctx:
+    def __init__(self, name):
+        self.name = name
+        self.screens = []
+        self.daemons = []
+        self.receivers = []
+        self.next_port = DAEMON_PORT + 1
+        self.expect_rc = 0
+        self.started = []
+        # False for a test that kills the daemon or loses messages on purpose: its receivers then see contacts without an end
+        self.story = True
+
+    def __enter__(self):
+        return self
+
+    def screen(self, product, **kw):
+        s = TouchScreen("tto-test-%d-%s" % (os.getpid(), self.name), TEST_VENDOR, product, **kw)
+        self.screens.append(s)
+        return s
+
+    def daemon(self, devices, name=None, **kw):
+        d = Daemon(name or "%s-%d" % (self.name, len(self.daemons)), devices, **kw)
+        self.daemons.append(d)
+        self.started.append(d)
+        return d
+
+    def receiver(self, subscribe=True, lease=10, host="127.0.0.1"):
+        r = Receiver(self.next_port, host=host)
+        self.next_port += 1
+        self.receivers.append(r)
+        r.story = subscribe
+        if subscribe:
+            r.keep_subscribed(lease)
+        return r
+
+    def __exit__(self, typ, value, tb):
+        problems = []
+        try:
+            for d in self.daemons:
+                try:
+                    rc = d.stop()
+                except Failure as e:
+                    problems.append(str(e))
+                    continue
+                if rc != self.expect_rc:
+                    problems.append("the daemon exited with %s, not %d: %s" % (rc, self.expect_rc, d.log_text()[-1500:]))
+            for d in list(dict.fromkeys(self.started + self.daemons)):
+                if d.proc.poll() is None:
+                    d.proc.kill()
+                    d.proc.wait()
+                    problems.append("a daemon was left running: %s" % d.log_path)
+                marks = d.sanitizer_reports() if d.rc is not None else sanitizer_marks(d.log_text())
+                if marks:
+                    problems.append("sanitizer reports in %s: %s" % (d.log_path, marks))
+            # what the daemons sent as they stopped is still on its way into the receivers
+            settle, seen = time.time() + 2, None
+            while time.time() < settle:
+                counts = [r.bundles for r in self.receivers]
+                if counts == seen:
+                    break
+                seen = counts
+                time.sleep(0.15)
+            for r in self.receivers:
+                problems += ["receiver %d: %s" % (r.port, p) for p in r.problems]
+                if self.story and r.story and r.discard is None and typ is None:
+                    problems += ["receiver %d: %s" % (r.port, p) for p in story_problems(r.all(0), r.prefix)[:6]]
+        finally:
+            for s in self.screens:
+                try:
+                    s.destroy()
+                except OSError:
+                    pass
+            for r in self.receivers:
+                r.close()
+        if not problems:
+            return False
+        if typ is None:
+            raise Failure("; ".join(problems))
+        if typ is Failure:
+            raise Failure("%s; and at the end of the test: %s" % (value, "; ".join(problems))) from value
+        print("      at the end of the test: %s" % "; ".join(problems), flush=True)
+        return False
+
+
+def connected(r, dev="t", value=1, timeout=RESTART, since=0):
+    return r.wait("/touch/device/%s/connected" % dev, lambda m: m.args == [value], timeout=timeout, since=since)
+
+
+def reads_a_screen(d, timeout=RESTART):
+    """As connected(), for a test whose receivers get no status."""
+    began = time.time()
+    while " connected: " not in d.log_text():
+        check(time.time() - began < timeout + KERNEL.allowance(), "it never read a screen: %s" % d.log_text()[-600:])
+        time.sleep(0.02)
+
+
+def contact_phases(msgs, dev="t"):
+    """What each contact of a screen went through, by its id. That it was allowed to is story_problems()'s part, at the end of every test."""
+    phases = {}
+    for m in msgs:
+        touch = watch.touch_parts(m.address[len("/touch"):])
+        if touch and touch[0] == dev:
+            phases.setdefault(m.args[0], []).append(touch[1])
+    return phases
+
+
+def by_the_rules(items, prefix="/touch"):
+    """What a receiver that follows OSC.md makes of its log: the contacts it had to end without an up or a cancel, and what it still holds."""
+    contacts = watch.Contacts()
+    ended = []
+    for m in items:
+        rest = m.address[len(prefix):]
+        touch = watch.touch_parts(rest)
+        parts = rest.split("/")
+        if rest == "/alive":
+            ended += contacts.alive(m.args[1])
+        elif rest == "/bye":
+            ended += contacts.bye()
+        elif touch:
+            contacts.touch(touch[0], touch[1], m.args[0], watch.touch_frame(touch[1], m.args))
+        elif len(parts) == 4 and parts[1] == "device" and parts[3] == "active":
+            ended += contacts.active(parts[2], m.args[0], set(m.args[1:]))
+    return [e[:2] for e in ended], sorted(contacts.held)
+
+
+_seq = [1000]
+
+
+def next_seq():
+    _seq[0] += 1
+    return _seq[0]
+
+
+def req(r, address, *args):
+    s = next_seq()
+    m = r.mark()
+    r.send("/touch/request", s, address, *args)
+    return r.wait("/touch/reply", lambda x: x.args[0] == s, since=m).args[1:]
+
+
+def raw_receiver(port, host="127.0.0.1"):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((host, port))
+    s.settimeout(0.2)
+    return s
+
+
+def raw_messages(sock, during):
+    """Every message that arrives within `during` seconds, with its type tags: (address, tags, args)."""
+    out = []
+    end = time.time() + during
+    while time.time() < end:
+        try:
+            data, _ = sock.recvfrom(65536)
+        except socket.timeout:
+            continue
+        for part in split_packet(data):
+            address, pos = watch._string(part, 0)
+            tags, _ = watch._string(part, pos)
+            out.append((address, tags, watch.decode_message(part)[1]))
+    return out
+
+
+def split_packet(data):
+    if not data.startswith(b"#bundle\0"):
+        return [data]
+    out, pos = [], 16
+    while pos < len(data):
+        size = struct.unpack_from(">I", data, pos)[0]
+        out += split_packet(data[pos + 4:pos + 4 + size])
+        pos += 4 + size
+    return out
+
+
+def description(r, since=None):
+    m = r.mark() if since is None else since
+    r.send("/touch/describe")
+    done = r.wait("/touch/describe/done", since=m, timeout=3)
+    items = [json.loads(x.args[0]) for x in r.all(m, "/touch/describe/item")]
+    check(len(items) == done.args[0], "describe sent %d items and said %d" % (len(items), done.args[0]))
+    return {(i.get("kind"), i.get("address", i.get("id"))): i for i in items}
+
+
+def said_at(line):
+    """When the daemon wrote a line of its log, on the clock of time.time()."""
+    stamp, ms = line[:23].split(".")
+    return time.mktime(time.strptime(stamp, "%Y-%m-%d %H:%M:%S")) + int(ms) / 1000.0
+
+
+def log_lines(d, *words):
+    return [line for line in d.log_text().split("\n") if all(w in line for w in words)]

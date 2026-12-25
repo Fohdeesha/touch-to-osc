@@ -12,10 +12,14 @@ double unit(int32_t v, const Axis& a) {
     return (double(v) - double(a.min)) / (double(a.max) - double(a.min));
 }
 
+double miss_at(const std::vector<double>& c, const CalPoint& p, double w, double h) {
+    return std::hypot((c[0] * p.u + c[1] * p.v + c[2] - p.x) * w, (c[3] * p.u + c[4] * p.v + c[5] - p.y) * h);
+}
+
 }
 
 Mapping::Mapping(const DeviceConfig& cfg, Axis x, Axis y)
-    : x_(x), y_(y), rotation_(cfg.rotation), mirror_x_(cfg.mirror_x), mirror_y_(cfg.mirror_y) {
+    : x_(x), y_(y), rotation_(cfg.rotation), mirror_x_(cfg.mirror.find('x') != std::string::npos), mirror_y_(cfg.mirror.find('y') != std::string::npos) {
     if (cfg.calibration.size() == 6) {
         calibrated_ = true;
         std::copy(cfg.calibration.begin(), cfg.calibration.end(), c_);
@@ -33,7 +37,8 @@ Mapping::Mapping(const DeviceConfig& cfg, Axis x, Axis y)
 }
 
 Result<CalFit> fit_calibration(const std::vector<CalPoint>& p) {
-    if (p.size() < 3 || p.size() > 16) return err("calibration/fit takes 3 to 16 points, four numbers each: x y where the target was shown, u v where it was touched");
+    if (p.size() < kMinCalPoints || p.size() > kMaxCalPoints)
+        return err("a calibration is fitted to " + std::to_string(kMinCalPoints) + " to " + std::to_string(kMaxCalPoints) + " points");
     double n = double(p.size()), mu = 0, mv = 0, mx = 0, my = 0;
     for (const auto& q : p) {
         mu += q.u;
@@ -67,30 +72,47 @@ Result<CalFit> fit_calibration(const std::vector<CalPoint>& p) {
     double half = (suu + svv) / 2;
     double least = half - std::sqrt(std::max(0.0, half * half - det));
     if (!(least >= 1e-4))
-        return err("the touched points lie on one line (or nearly), so they cannot fix a calibration: use targets spread over the screen, at least three not in a row");
+        return err("the touched points lie on one line (or nearly), so they cannot fix a calibration: use targets spread over the screen, at least three not "
+                   "in a row");
     CalFit f;
     double ax = (sux * svv - svx * suv) / det, bx = (svx * suu - sux * suv) / det;
     double ay = (suy * svv - svy * suv) / det, by = (svy * suu - suy * suv) / det;
     f.c = {ax, bx, mx - ax * mu - bx * mv, ay, by, my - ay * mu - by * mv};
     for (size_t i = 0; i < p.size(); ++i) {
-        double fx = f.c[0] * p[i].u + f.c[1] * p[i].v + f.c[2];
-        double fy = f.c[3] * p[i].u + f.c[4] * p[i].v + f.c[5];
-        double miss = std::hypot(fx - p[i].x, fy - p[i].y);
-        if (miss > f.worst) {
-            f.worst = miss;
-            f.worst_at = i;
-        }
+        double miss = miss_at(f.c, p[i], 1, 1);
+        if (miss <= f.worst) continue;
+        f.worst = miss;
+        f.worst_at = i;
     }
     return f;
+}
+
+double CalFit::worst_mm(const std::vector<CalPoint>& points, double w_mm, double h_mm) const {
+    if (w_mm <= 0 || h_mm <= 0) return -1;
+    double most = 0;
+    for (const auto& p : points) most = std::max(most, miss_at(c, p, w_mm, h_mm));
+    return most;
 }
 
 void Mapping::oriented(int32_t raw_x, int32_t raw_y, double& px, double& py) const {
     double u = unit(raw_x, x_), v = unit(raw_y, y_);
     switch (rotation_) {
-    case 90: px = 1.0 - v; py = u; break;
-    case 180: px = 1.0 - u; py = 1.0 - v; break;
-    case 270: px = v; py = 1.0 - u; break;
-    default: px = u; py = v; break;
+    case 90:
+        px = 1.0 - v;
+        py = u;
+        break;
+    case 180:
+        px = 1.0 - u;
+        py = 1.0 - v;
+        break;
+    case 270:
+        px = v;
+        py = 1.0 - u;
+        break;
+    default:
+        px = u;
+        py = v;
+        break;
     }
     if (mirror_x_) px = 1.0 - px;
     if (mirror_y_) py = 1.0 - py;

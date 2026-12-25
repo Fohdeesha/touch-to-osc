@@ -29,9 +29,6 @@ public:
         return true;
     }
 
-    bool empty() const { return head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire); }
-    static constexpr size_t capacity() { return N; }
-
 private:
     alignas(64) std::atomic<size_t> head_{0};
     alignas(64) std::atomic<size_t> tail_{0};

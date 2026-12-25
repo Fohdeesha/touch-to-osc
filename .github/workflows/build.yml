@@ -1,0 +1,43 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:11", "debian:12", "debian:13", "ubuntu:22.04", "ubuntu:24.04"]
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Debian 11 is only in the archive
+        if: matrix.image == 'debian:11'
+        run: |
+          echo "deb http://archive.debian.org/debian bullseye main" > /etc/apt/sources.list
+          echo "deb http://archive.debian.org/debian-security bullseye-security main" >> /etc/apt/sources.list
+          rm -f /etc/apt/sources.list.d/*
+          echo "Acquire::Check-Valid-Until false;" > /etc/apt/apt.conf.d/99archive
+      - name: tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends cmake ninja-build g++ pkg-config libevdev-dev python3
+      - name: build
+        run: |
+          cmake -S . -B build -G Ninja -DTTO_WERROR=ON
+          ninja -C build
+      - name: unit tests
+        run: build/tto_tests
+      - name: the example config, and the test scripts compile
+        run: |
+          build/touch-to-osc --check-config config.example.toml
+          python3 -m compileall -q tests tools

@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -18,16 +17,23 @@ struct Message {
 
 std::vector<uint8_t> encode(const Message& m);
 std::vector<uint8_t> encode_bundle(const std::vector<Message>& msgs);
-// set when a message is well formed but carries an argument of a type commands never take
-struct DecodeIssue {
-    std::string address;
-    std::string what;
+
+constexpr size_t kMaxArgs = 256;
+constexpr size_t kMaxText = 4096;
+
+struct Unreadable {
+    Message read;
+    std::string why;
 };
 
-std::optional<Message> decode(const uint8_t* data, size_t len, DecodeIssue* issue = nullptr);
-std::optional<std::vector<Message>> decode_packet(const uint8_t* data, size_t len, DecodeIssue* issue = nullptr);
+struct Packet {
+    std::vector<Message> messages;
+    std::vector<Unreadable> unreadable;
+};
 
-bool valid_address(const std::string& a);
+Packet decode(const uint8_t* data, size_t len);
+
+std::string address_problem(const std::string& a);
 
 class Writer {
 public:
@@ -35,16 +41,15 @@ public:
 
     void begin_bundle();
     void begin_message(const char* address, const char* tags);
-    void i(int32_t v);
+    void i(int32_t v) { be32(uint32_t(v)); }
     void f(float v);
     void h(int64_t v);
-    void s(const char* v);
+    void s(const char* v) { padded(v); }
     void end_message();
 
     bool ok() const { return ok_; }
     size_t size() const { return pos_; }
     const uint8_t* data() const { return buf_; }
-    int messages() const { return messages_; }
 
 private:
     void put(const void* p, size_t n);
@@ -55,9 +60,7 @@ private:
     size_t cap_;
     size_t pos_ = 0;
     size_t size_at_ = 0;
-    bool in_bundle_ = false;
     bool ok_ = true;
-    int messages_ = 0;
 };
 
 }

@@ -19,10 +19,15 @@ struct CalPoint {
     double u = 0, v = 0;
 };
 
+constexpr size_t kMinCalPoints = 3;
+constexpr size_t kMaxCalPoints = 16;
+
 struct CalFit {
     std::vector<double> c;
     double worst = 0;
     size_t worst_at = 0;
+    // -1 on a screen that does not say how large it is
+    double worst_mm(const std::vector<CalPoint>& points, double w_mm, double h_mm) const;
 };
 
 // the six calibration numbers that take where targets were touched (u, v) to where they were shown (x, y)
@@ -35,7 +40,9 @@ public:
 
     void map(int32_t raw_x, int32_t raw_y, float& x, float& y) const;
     void map_uncalibrated(int32_t raw_x, int32_t raw_y, float& u, float& v) const;
+    // of the display, so after the rotation
     float aspect() const { return aspect_; }
+    // of the panel as it is built, so before the rotation; 0 when the screen does not say
     float width_mm() const { return w_mm_; }
     float height_mm() const { return h_mm_; }
 

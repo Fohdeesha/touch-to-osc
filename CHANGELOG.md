@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0 - 2026-12-25
+
+- Two screens of the same model get read right and keep their places after a replug
+- A finger resting on the screen while it's plugged in isn't taken for a new touch
+- Reads eGalax, ELO and 3M touchscreens
+- An app that sends back everything it gets can't flood it anymore
+- `ping`, `hello`, `describe` and `status/send` work from buttons that send 1 and 0
+- Stops and restarts don't hang on a stuck USB port
+- osc_api is 7, nothing you already use changed
+- Lots of small fixes: saved settings, restarts, leases, calibration, `--dump`, clearer messages
+- Heads up: saved settings from before 0.6 aren't read anymore
+
 ## 0.8.0 - 2026-11-25
 
 Fixes from a full review. Nothing on the wire changed (still osc_api 6).

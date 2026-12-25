@@ -2,13 +2,13 @@
 
 #include "core/clock.h"
 #include "core/result.h"
+#include "core/worker.h"
 
-#include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace tto {
@@ -21,35 +21,34 @@ public:
         Status result;
     };
 
-    FileWriter();
-    ~FileWriter();
-    FileWriter(const FileWriter&) = delete;
-    FileWriter& operator=(const FileWriter&) = delete;
+    // `done` is called on the worker's thread after every outcome
+    explicit FileWriter(Worker& worker, std::function<void()> done = nullptr);
 
-    void write(const std::string& path, std::string contents);
-    void remove(const std::string& path);
+    void write(const std::string& path, std::string contents) { queue(path, Job{false, std::move(contents), monotonic_ns()}); }
+    void remove(const std::string& path) { queue(path, Job{true, std::string(), monotonic_ns()}); }
     std::vector<Outcome> outcomes();
-    bool idle() const;
-    bool wait_idle(Nanos max) const;
+    Nanos unfinished_since(const std::string& path) const;
 
 private:
     struct Job {
         bool remove = false;
         std::string contents;
+        Nanos since = 0;
     };
     struct Shared {
-        mutable std::mutex m;
-        std::condition_variable cv;
+        std::mutex m;
         std::map<std::string, Job> pending;
         std::vector<Outcome> done;
-        bool busy = false;
-        bool stop = false;
+        std::string path;
+        Nanos since = 0;
+        std::function<void()> tell;
+        void finish(Outcome o);
     };
-    void start();
-    static void loop(std::shared_ptr<Shared> sh);
+    void queue(const std::string& path, Job job);
+    static void work(const std::shared_ptr<Shared>& sh, const std::string& path);
 
+    Worker& worker_;
     std::shared_ptr<Shared> sh_;
-    std::thread thread_;
 };
 
 }

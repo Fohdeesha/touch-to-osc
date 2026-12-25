@@ -47,6 +47,7 @@ int StartGuard::begin(Nanos boot_now) {
 
 void StartGuard::clear() {
     if (!file_.empty()) unlink(file_.c_str());
+    file_.clear();
 }
 
 Nanos boottime_ns() {

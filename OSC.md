@@ -1,4 +1,4 @@
-# OSC interface (osc_api 6)
+# OSC interface (osc_api 7)
 
 All UDP. Send commands and subscriptions to the daemon's `listen` port (9480). It sends from
 other ports, so a firewall in front of a receiver has to let in UDP from its machine.
@@ -6,16 +6,24 @@ Addresses start with the prefix (`/touch`); each screen shows up by its config `
 below).
 
 - Numbers you send can be `i`, `h`, `d` or a whole `f` (`T`/`F` = 1/0). Strings are ASCII.
+- A message can have up to 256 arguments and 4096 characters in a string. Bundles work, up to
+  4 deep; every message in one stands for itself and time tags are ignored. No address
+  patterns: send one message per address.
 - Later versions only add addresses and append arguments, so ignore what you don't know.
 - Answers go to the IP and port a command came from (or the port it names), plus every port
-  that IP holds a lease on.
+  that IP holds a lease on. The long ones, to `status/send` and `describe`, only go to that
+  one port.
+- Don't send back what you get. Messages only the daemon sends (alives, touches, events and so
+  on) are never answered, and while they come from you, your settings only count inside a
+  `request`.
 
 ## Guarantees
 
 - Every contact ends with exactly one `up` or `cancel`, sent by the daemon: unplugs, silent
   screens, resyncs, USB resets, stops and restarts all cancel what's down.
 - Every second the contacts still down go out, so a lost `up` clears within a second.
-- A finger already down when reading starts is never announced. A `cancel` is never a tap.
+- A finger already down when reading starts is never announced, unless the screen only
+  reports it once it moves. A `cancel` is never a tap.
 - Nothing creates a touch, and reading touches never waits on the network or the disk.
 - If the reading of a screen with `silence_ms` on ever stops dead with contacts down, the
   daemon says so in an event, sends `bye` and exits so its service starts it again.
@@ -32,7 +40,7 @@ One bundle per screen frame that changed something, one message per changed cont
     /touch/screen/up      i contact  f x  f y  i frame  h t_us
     /touch/screen/cancel  i contact  s reason  i frame  h t_us
 
-- `contact` counts up from 1 per run, never reused.
+- `contact` counts up from 1 per run and isn't reused (after 2147483647 it starts at 1 again).
 - `x`, `y`: 0..1 of the display, top left `0 0`, after rotation, mirror and calibration.
   Where a picture sits on the screen is the receiver's job.
 - `frame` numbers this screen's bundles from 1 per run; a gap means a lost bundle.
@@ -51,13 +59,17 @@ One bundle per screen frame that changed something, one message per changed cont
 
 - `hello` answers any host, broadcast too; `allowed` says if that host may subscribe.
 - Leases are per (IP, port), 1-60 s (10 default), 8 max. Renew every few seconds. They
-  survive a `restart`, not a stop.
+  survive a `restart` with what they asked for, not a stop, and end when their host is taken
+  off `allowed_ips`.
+- `allowed_ips` goes by the sender's address, and anyone on your network can fake that. It
+  keeps out mistakes, not attackers.
 - `what`: `all` (default), `touches` or `status`, optionally plus `plain` ("touches plain").
   `plain` sends no `h` (touches without `t_us`, counts as `i`) for OSC libraries without
   64-bit ints.
 - `alive` comes every second with one `active` per screen: the contacts down as of `frame`.
-  A new lease gets one at once, before its first touch. `run` is random per start. `bye`
-  comes on a clean stop or restart.
+  With a lot of screens that takes more than one packet.
+- A new lease or saved destination gets an `alive` before its first touch, always. `run` is
+  random per start. `bye` comes on a clean stop or restart.
 
 Receiver rules:
 
@@ -70,7 +82,7 @@ Receiver rules:
    saw, or one that rule 2 or 3 already ended.
 5. Only an `up` is a lift. Never treat a `cancel`, or a contact ended by rule 2 or 3, as a
    tap.
-6. If `status_gen` skips, ask for `status/send`.
+6. If `status_gen` skips, ask for `status/send` (only for leases that get the status).
 7. Take packets only from the address the daemon's packets come from.
 
 `tools/watch.py` (installed as `touch-to-osc-watch`) has rules 1 to 5 as a small class,
@@ -82,7 +94,7 @@ Sent in full on a new lease, on `status/send` and every 10 s, and each part agai
 changes. Each status bundle starts with `status_gen`.
 
     /touch/status_gen                      i
-    /touch/osc_api                         i 6
+    /touch/osc_api                         i 7
     /touch/version                         s
     /touch/run                             i
     /touch/health                          s ok|warning|fault
@@ -94,7 +106,7 @@ changes. Each status bundle starts with `status_gen`.
     /touch/prefix                          s          settable (restart)
     /touch/log_level                       s          settable
     /touch/allowed_ips                     s ...
-    /touch/saved_destinations              s ...      "ip:port touches status"
+    /touch/saved_destinations              s ...      "ip:port touches status plain", those that apply
     /touch/overrides                       s ...      settings saved over OSC
     /touch/devices                         s id ...
     /touch/unused_screens                  s ...      "port usb name"
@@ -120,12 +132,14 @@ changes. Each status bundle starts with `status_gen`.
     /touch/device/screen/usb               s          "vvvv:pppp serial"
     /touch/device/screen/port              s
     /touch/device/screen/slots             i
-    /touch/device/screen/size_mm           f w  f h
+    /touch/device/screen/size_mm           f w  f h   the panel's own, before rotation
     /touch/device/screen/rotation          i 0|90|180|270   settable
     /touch/device/screen/mirror            s ""|x|y|xy      settable
     /touch/device/screen/aspect            f          settable
     /touch/device/screen/silence_ms        i          settable
     /touch/device/screen/grabbed           i 0|1
+
+A screen that's turned off (`enabled 0`) stays held, so nothing else on the machine acts on it.
 
 `state`: `starting`, `ok`, `not connected`, `disabled`, `no permission`, `grab refused`,
 `read error`, `not a touchscreen`, `restarting`, `identifying`, `calibrating`.
@@ -165,14 +179,16 @@ something needs a look. `reasons` says which.
     /touch/device/screen/calibration/fit  f x f y f u f v ...    3 to 16 points
     -> /touch/device/screen/calibration/fitted  f worst  f worst_mm
 
-Both pause touches (cancelled `identifying` or `calibrating`) and end by themselves. For
-calibration, show targets, collect where each was touched (`u v`, uncalibrated), and send
-target and touch pairs to `fit`. The daemon fits, applies and saves it, and refuses a fit
-that misses by more than 5% of the screen.
+Both pause touches (cancelled `identifying` or `calibrating`) and end by themselves. The
+results go to status receivers and to the host that asked. Every `down` gets its `up`, also
+when the time runs out or the screen is unplugged. For calibration, show targets, collect
+where each was touched (`u v`, uncalibrated), and send target and touch pairs to `fit`. The
+daemon fits, applies and saves it, and refuses a fit that misses by more than 5% of the
+screen. `worst_mm` is -1 when the screen doesn't report its size.
 
 ## Self-description
 
-    /touch/describe [i port]   -> /touch/describe/item s json ...   then   /touch/describe/done i items
+    /touch/describe [i port]   -> /touch/describe/item s json ...   then   /touch/describe/done i items   (2 a second per host)
 
 One JSON object per setting, action and device, with its address, type, allowed values,
 current and config values, and what a change does (`effect`: `live`, `cancels`, `reopens`,
@@ -184,10 +200,13 @@ current and config values, and what a change does (`effect`: `live`, `cancels`, 
     /touch/request  i seq  s address  ...args   -> /touch/reply  i seq  s ok|refused  s note
 
 Wrap any command in `request` to get exactly one reply; a repeated seq gets the same reply
-without running again. A bare command that's refused gets `/touch/error  s address  s note`.
+without running again (the last 64 per host, for 30 s). One that restarts the daemon is
+answered once the checks before it are done, a second or so. A bare command that's refused
+gets `/touch/error  s address  s note`. A port of 0 or 1 counts as none, since buttons send
+those.
 
     /touch/ping [i port]            -> /touch/pong i run
-    /touch/status/send [i port]     -> the full status (one every 200 ms, across all hosts)
+    /touch/status/send [i port]     -> the full status (5 a second per host)
     /touch/restart                  restart the daemon (leases are kept; 10 in a row, then one every 30 s)
     /touch/device/screen/usb_reset  reset the screen's USB hub now (one every 5 s)
 
@@ -208,7 +227,7 @@ Settings live at the address the status reports them on, and are saved:
     /touch/log_level                   s
     /touch/allowed_ips/add             s ip
     /touch/allowed_ips/remove          s ip
-    /touch/saved_destinations/add      s "ip:port" [i touches  i status]
+    /touch/saved_destinations/add      s "ip:port" [i touches  i status  [i plain]]
     /touch/saved_destinations/remove   s "ip:port"
     /touch/devices/add                 s id  s match_usb  s match_port
     /touch/devices/remove              s id
@@ -218,5 +237,7 @@ Settings live at the address the status reports them on, and are saved:
 
 `rotation`, `mirror` and `calibration` cancel the screen's contacts; `grab` and `match_*`
 reopen it; `devices`, `listen` and `prefix` restart the daemon, and are refused when they
-can't be saved first, or after 10 restarts in a row (see `restart`). Hosts outside
-`allowed_ips` can only `hello`. Nothing creates a touch.
+can't be saved first, or after 10 restarts in a row (see `restart`). A calibration is for one
+rotation and mirror: change those and the reply says to do it again. `devices/remove` drops
+the settings saved for that screen too. Hosts outside `allowed_ips` can only `hello`. Nothing
+creates a touch.

@@ -12,7 +12,8 @@ whatever's receiving decides what they mean. The full OSC reference is in [OSC.m
 ## Install
 
 Grab the `.deb` from the GitHub releases. The one file works on Debian 11 to 13 and Ubuntu
-22.04 and 24.04.
+22.04 and 24.04, on 64-bit PCs (amd64). For anything else, a Raspberry Pi say, build it (see
+Building).
 
     gh release download -R Fohdeesha/touch-to-osc -p '*.deb'
     sudo apt install ./touch-to-osc_*_amd64.deb
@@ -139,7 +140,8 @@ send `usb_reset` to reset it anyway.
 | A finger held still ends after 200 ms | the screen only reports while a finger moves: `silence_ms = 0` |
 | Touches rotated, flipped or offset | see Lining up the touch panel |
 | Two screens swapped | set `match_port` on each |
-| `--dump` shows nothing | the service holds the screen, stop it first |
+| Settings from one app do nothing, `sends what only touch-to-osc sends` in the journal | that app or a router sends back everything it gets: turn its feedback off |
+| `--dump` says another program holds the screen | that's the service, stop it first |
 | Other USB devices drop out for a moment | someone sent `usb_reset`, see USB recovery |
 | A tool gets no answer | answers go back to the port the command came from, so send and listen on the same one |
 | The service keeps restarting, `cannot listen` in the journal | the listen port is taken, or its address isn't up yet; the message says whether it comes from the config or was set over OSC. It tries again by itself, up to a minute apart; `sudo systemctl restart touch-to-osc` tries at once |
@@ -151,7 +153,7 @@ send `usb_reset` to reset it anyway.
     touch-to-osc --check-config[=FILE]        check the config and the saved settings
     touch-to-osc --status                     the running service's health and settings
     touch-to-osc --send ADDRESS [VALUE...]    send the service one command
-    touch-to-osc --dump[=ID]                  raw touch frames (stop the service first)
+    touch-to-osc --dump[=ID]                  what a screen's touches become (stop the service first)
     touch-to-osc-watch [--target IP:9480]     watch touches, status and events live
 
 `--status`, `--send` and the watcher need their machine in `allowed_ips` (the config that
@@ -198,10 +200,11 @@ out again.
     sudo python3 tests/e2e/run.py [--quick]    end-to-end, with virtual screens through /dev/uinput
     sudo python3 tests/hw/usb_recovery.py      USB recovery on a real screen
 
-The end-to-end tests use UDP 19480-19499 and virtual screens with USB vendor 7470, so a
-running service leaves them alone. The hardware test drops everything on the screen's USB
-bus a few times. For sanitizers, configure with `-DTTO_SANITIZE=address,undefined` (or
-`thread`) and run the tests with `TTO_BUILD=<that build dir>`.
+The end-to-end tests run several at a time (`--jobs=N`), each in a network of its own, on
+virtual screens with USB vendor 7470, so a running service leaves them alone. The hardware
+test drops everything on the screen's USB bus a few times. For sanitizers, configure with
+`-DTTO_SANITIZE=address,undefined` (or `thread`) and run the tests with
+`TTO_BUILD=<that build dir>`.
 
 ## License
 

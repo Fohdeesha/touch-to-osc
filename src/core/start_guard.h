@@ -19,10 +19,8 @@ Nanos start_hold(int short_runs);
 class StartGuard {
 public:
     explicit StartGuard(std::string dir);
-    bool on() const { return !file_.empty(); }
     int begin(Nanos boot_now);
     void clear();
-    const std::string& file() const { return file_; }
 
 private:
     std::string file_;

@@ -1,59 +1,56 @@
 #pragma once
 
+#include "core/net.h"
 #include "core/result.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace tto {
 
-struct HostPort {
-    std::string host;
-    int port = 0;
+struct UsbId {
+    uint16_t vendor = 0;
+    uint16_t product = 0;
 
-    std::string text() const { return host + ":" + std::to_string(port); }
-    bool operator==(const HostPort& o) const { return host == o.host && port == o.port; }
-    bool operator!=(const HostPort& o) const { return !(*this == o); }
+    std::string text() const;
+    bool operator==(const UsbId& o) const { return vendor == o.vendor && product == o.product; }
 };
 
 struct DestinationConfig {
-    HostPort address;
+    Address address;
     bool touches = true;
     bool status = true;
     bool plain = false;
 
-    bool operator==(const DestinationConfig& o) const {
-        return address.host == o.address.host && address.port == o.address.port && touches == o.touches && status == o.status && plain == o.plain;
-    }
+    std::string text() const;
+    bool operator==(const DestinationConfig& o) const { return address == o.address && touches == o.touches && status == o.status && plain == o.plain; }
 };
 
 struct DeviceConfig {
     std::string id;
     std::string label;
-    bool has_usb = false;
-    uint16_t vendor = 0;
-    uint16_t product = 0;
-    std::string serial;
-    std::string port;
-    bool grab = true;
-    int rotation = 0;
-    bool mirror_x = false;
-    bool mirror_y = false;
-    double aspect = 0;
-    std::vector<double> calibration;
-    int silence_ms = 200;
     bool enabled = true;
+    int rotation = 0;
+    std::string mirror;
+    std::vector<double> calibration;
+    double aspect = 0;
+    int silence_ms = 200;
+    bool grab = true;
+    std::optional<UsbId> match_usb;
+    std::string match_serial;
+    std::string match_port;
     bool usb_recovery = true;
 
     std::string match_text() const;
-    std::string mirror_text() const;
-    std::string usb_setting() const;
+    // a serial alone names no screen: most have none, or all the same one
+    bool names_a_screen() const { return match_usb || !match_port.empty(); }
 };
 
 struct Config {
     struct Osc {
-        HostPort listen{"0.0.0.0", 9480};
+        Address listen{"0.0.0.0", 9480};
         std::string prefix = "/touch";
         std::vector<std::string> allowed_ips;
         bool open_to_any = false;
@@ -67,6 +64,11 @@ struct Config {
     } paths;
     std::vector<DestinationConfig> destinations;
     std::vector<DeviceConfig> devices;
+
+    const DeviceConfig* device(const std::string& id) const;
+    const DestinationConfig* destination(const Address& at) const;
+    bool allows(const std::string& ip) const;
+    std::string device_ids() const;
 };
 
 constexpr size_t kMaxDevices = 16;
@@ -74,28 +76,19 @@ constexpr size_t kMaxDestinations = 16;
 constexpr size_t kMaxAllowedIps = 64;
 constexpr size_t kMaxConfigBytes = 1 << 20;
 
-Result<Config> parse_config(const std::string& toml_text, const std::string& source_name);
+// `source` is what errors call the text; `path` is the file it is from, which no setting may name as a file to write
+Result<Config> parse_config(const std::string& toml_text, const std::string& source, const std::string& path);
+Result<std::string> read_config(const std::string& path);
 Result<Config> load_config(const std::string& path);
-std::vector<std::string> overlap_warnings(const Config& c);
+std::vector<std::string> config_warnings(const Config& c);
 
-bool parse_host_port(const std::string& s, HostPort& out);
-bool sends_to_itself(const HostPort& listen, const HostPort& to);
-std::string usb_text(uint16_t vendor, uint16_t product);
+std::optional<UsbId> parse_usb_id(const std::string& s);
 
-std::string check_rotation(long long v);
-std::string check_mirror(const std::string& v);
-std::string check_aspect(double v);
-std::string check_calibration(const std::vector<double>& v);
-bool calibration_is_flat(const std::vector<double>& v);
-std::string check_silence(long long v);
-std::string check_usb(const std::string& v, uint16_t* vendor, uint16_t* product);
-std::string check_text(const std::string& v, size_t max_len);
-std::string check_ipv4(const std::string& v);
-std::string check_log_level(const std::string& v);
-std::string check_destination(const std::string& v, HostPort& out);
-std::string check_listen(const std::string& v, HostPort& out);
-std::string check_prefix(const std::string& v);
-std::string check_device_id(const std::string& v);
-void set_mirror(DeviceConfig& d, const std::string& m);
+std::string text_problem(const std::string& v, size_t max_len);
+std::string usb_id_problem(const std::string& v);
+std::string device_id_problem(const std::string& v);
+std::string destination_problem(const std::string& v);
+std::string host_problem(const std::string& ip);
+bool names_a_host(const std::string& ip);
 
 }

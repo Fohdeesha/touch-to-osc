@@ -1,21 +1,17 @@
 #include "config/state.h"
 
-#include "config/atomic_file.h"
 #include "config/config.h"
 #include "config/strict_toml.h"
+#include "core/file.h"
 
-#include <toml++/toml.hpp>
-
-#include <cerrno>
 #include <ctime>
-#include <sstream>
 #include <sys/stat.h>
 
 namespace tto {
 
 namespace {
 
-bool plain(const std::string& s, size_t max_len) { return check_text(s, max_len).empty(); }
+bool plain(const std::string& s, size_t max_len) { return text_problem(s, max_len).empty(); }
 
 std::string text_of(const toml::node* n) {
     if (!n || !n->is_string()) return {};
@@ -60,15 +56,13 @@ std::string state_text(const State& s) {
     if (!s.config_path.empty()) {
         t.insert("config_that_worked", toml::table{{"path", s.config_path}, {"saved", s.config_saved}, {"text", s.config_text}});
     }
-    std::ostringstream os;
-    os << "# Written by touch-to-osc: what it keeps between runs (the USB port each screen was last read on,\n"
-       << "# and a copy of the last config file that started). Not settings; it may be deleted while touch-to-osc is stopped.\n\n"
-       << plain_toml(t) << "\n";
-    return os.str();
+    return "# Written by touch-to-osc: what it keeps between runs (the USB port each screen was last read on,\n"
+           "# and a copy of the last config file that started). Not settings; it may be deleted while touch-to-osc is stopped.\n\n" +
+           plain_toml(t) + "\n";
 }
 
 State load_state(const std::string& path, std::string* problem) {
-    struct stat st {};
+    struct stat st{};
     if (path.empty() || stat(path.c_str(), &st) != 0) return State();
     auto text = read_file(path, 4 * kMaxConfigBytes);
     if (!text) {

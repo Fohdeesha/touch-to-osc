@@ -8,7 +8,7 @@ import time
 EV_SYN, EV_KEY, EV_ABS, EV_MSC = 0, 1, 3, 4
 SYN_REPORT = 0
 MSC_TIMESTAMP = 5
-BTN_TOUCH = 0x14A
+BTN_TOOL_FINGER, BTN_TOUCH = 0x145, 0x14A
 ABS_X, ABS_Y = 0x00, 0x01
 ABS_MT_SLOT = 0x2F
 ABS_MT_POSITION_X, ABS_MT_POSITION_Y = 0x35, 0x36
@@ -42,7 +42,7 @@ def ui_get_sysname(length):
 
 class TouchScreen:
     def __init__(self, name, vendor, product, slots=10, xmax=1920, ymax=1080, resolution=4, direct=True, phys=None, multitouch=True, btn_touch=True,
-                 tool=False):
+                 tool=False, touchpad=False):
         self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
         self.slots = slots
         self.multitouch = multitouch
@@ -52,6 +52,8 @@ class TouchScreen:
         for ev in (EV_SYN, EV_KEY, EV_ABS, EV_MSC):
             fcntl.ioctl(self.fd, UI_SET_EVBIT, ev)
         fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_TOUCH)
+        if touchpad:
+            fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_TOOL_FINGER)
         fcntl.ioctl(self.fd, UI_SET_MSCBIT, MSC_TIMESTAMP)
         axes = [(ABS_X, 0, xmax, resolution), (ABS_Y, 0, ymax, resolution)]
         if multitouch:
@@ -66,7 +68,7 @@ class TouchScreen:
         for code, lo, hi, res in axes:
             fcntl.ioctl(self.fd, UI_SET_ABSBIT, code)
             fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack("H2xiiiiii", code, 0, lo, hi, 0, 0, res))
-        if direct:
+        if direct and not touchpad:
             fcntl.ioctl(self.fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT)
         if phys:
             fcntl.ioctl(self.fd, UI_SET_PHYS, phys.encode() + b"\0")

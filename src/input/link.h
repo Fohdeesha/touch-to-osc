@@ -14,8 +14,7 @@
 
 namespace tto {
 
-constexpr size_t kMaxLeases = 8;
-constexpr size_t kMaxSendTargets = kMaxDestinations + kMaxLeases;
+constexpr size_t kMaxSendTargets = 32;
 
 struct DestSet {
     uint32_t n = 0;
@@ -47,11 +46,9 @@ struct DevInfo {
     bool grabbed = false;
     bool enabled = true;
     int32_t slots = 0;
-    int32_t matching = 0;
     float w_mm = 0;
     float h_mm = 0;
     float aspect = 0;
-    char node[64] = {};
     char name[128] = {};
     char usb[192] = {};
     char port[64] = {};
@@ -65,13 +62,12 @@ struct ActiveSnap {
     int32_t ids[kMaxSlots] = {};
 };
 
-enum class EventKind : uint8_t { device, resync, palm, grab, silence, enabled };
+enum class EventKind : uint8_t { device, resync, grab, silence, enabled };
 
 inline const char* event_kind_name(EventKind k) {
     switch (k) {
     case EventKind::device: return "device";
     case EventKind::resync: return "resync";
-    case EventKind::palm: return "palm";
     case EventKind::grab: return "grab";
     case EventKind::silence: return "silence";
     case EventKind::enabled: return "enabled";
@@ -81,7 +77,7 @@ inline const char* event_kind_name(EventKind k) {
 
 enum class ReadMode : uint8_t { touches, identify, calibrate };
 
-// a touch seen while touches are paused: where it landed, for identify and guided calibration
+// x y as receivers would get it, u v before calibration
 struct ModeTouch {
     int32_t contact = 0;
     bool down = true;
@@ -95,14 +91,14 @@ struct ReaderEvent {
     char text[320] = {};
 };
 
-struct DeviceShared {
+// What the thread that reads a screen and the control thread share. Each member has one writer, and on the way of a touch neither
+// waits for the other.
+struct ReaderLink {
+    int notify_fd = -1;
+
+    UniqueFd wake;
     TripleBuffer<DestSet> dests;
-    TripleBuffer<DevInfo> info;
-    TripleBuffer<ActiveSnap> active;
-    SpscRing<ReaderEvent, 64> events;
-    SpscRing<uint32_t, 2048> latency_us;
-    SpscRing<ModeTouch, 128> mode_touches;
-    std::atomic<uint8_t> mode{0};
+    std::atomic<ReadMode> mode{ReadMode::touches};
     std::atomic<bool> want_enabled{true};
     std::atomic<int32_t> silence_ms{0};
     std::atomic<bool> stop{false};
@@ -110,6 +106,14 @@ struct DeviceShared {
     std::mutex cfg_mutex;
     DeviceConfig next_cfg;
     std::atomic<uint32_t> cfg_gen{0};
+
+    // a touch may go out: not while it has no screen, and not after the last cancel of a stop
+    std::atomic<bool> sends{false};
+    TripleBuffer<DevInfo> info;
+    TripleBuffer<ActiveSnap> active;
+    SpscRing<ReaderEvent, 64> events;
+    SpscRing<ModeTouch, 128> mode_touches;
+    SpscRing<uint32_t, 2048> latency_us;
     std::atomic<int32_t> contacts{0};
     std::atomic<int64_t> oldest_down_ns{0};
     std::atomic<int64_t> last_frame_ns{0};
@@ -118,14 +122,12 @@ struct DeviceShared {
     std::atomic<uint64_t> resyncs{0};
     std::atomic<uint64_t> send_drops{0};
     std::atomic<uint64_t> cancels{0};
-    std::atomic<uint64_t> silences{0};
     std::atomic<uint64_t> losses{0};
     std::atomic<int64_t> last_loss_ns{0};
     std::atomic<int64_t> last_back_ns{0};
     std::atomic<uint64_t> lost_events{0};
     std::atomic<uint64_t> touched_frames{0};
     std::atomic<int64_t> touched_ns{0};
-    UniqueFd wake;
 };
 
 }

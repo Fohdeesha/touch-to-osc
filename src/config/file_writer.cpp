@@ -1,98 +1,69 @@
 #include "config/file_writer.h"
 
-#include "config/atomic_file.h"
-#include "core/process.h"
+#include "core/file.h"
 
-#include <cerrno>
 #include <exception>
-#include <unistd.h>
+#include <utility>
 
 namespace tto {
 
-FileWriter::FileWriter() : sh_(std::make_shared<Shared>()) {}
+FileWriter::FileWriter(Worker& worker, std::function<void()> done) : worker_(worker), sh_(std::make_shared<Shared>()) { sh_->tell = std::move(done); }
 
-void FileWriter::start() {
-    if (!thread_.joinable()) thread_ = std::thread(loop, sh_);
+void FileWriter::Shared::finish(Outcome o) {
+    {
+        std::lock_guard<std::mutex> lock(m);
+        done.push_back(std::move(o));
+        path.clear();
+        since = 0;
+    }
+    if (tell) tell();
 }
 
-FileWriter::~FileWriter() {
-    if (!thread_.joinable()) return;
-    bool busy;
+void FileWriter::queue(const std::string& path, Job job) {
+    bool remove = job.remove, first;
     {
         std::lock_guard<std::mutex> lock(sh_->m);
-        sh_->stop = true;
-        busy = sh_->busy || !sh_->pending.empty();
+        const auto waiting = sh_->pending.find(path);
+        first = waiting == sh_->pending.end();
+        if (!first) job.since = waiting->second.since;
+        sh_->pending[path] = std::move(job);
     }
-    sh_->cv.notify_all();
-    if (busy) thread_.detach();
-    else thread_.join();
+    if (!first || worker_.add([sh = sh_, path] { work(sh, path); })) return;
+    {
+        std::lock_guard<std::mutex> lock(sh_->m);
+        sh_->pending.erase(path);
+    }
+    sh_->finish(Outcome{path, remove, err("touch-to-osc is out of threads")});
 }
 
-void FileWriter::write(const std::string& path, std::string contents) {
-    start();
+void FileWriter::work(const std::shared_ptr<Shared>& sh, const std::string& path) {
+    Job job;
     {
-        std::lock_guard<std::mutex> lock(sh_->m);
-        sh_->pending[path] = Job{false, std::move(contents)};
+        std::lock_guard<std::mutex> lock(sh->m);
+        job = std::move(sh->pending[path]);
+        sh->pending.erase(path);
+        sh->path = path;
+        sh->since = job.since;
     }
-    sh_->cv.notify_all();
-}
-
-void FileWriter::remove(const std::string& path) {
-    start();
-    {
-        std::lock_guard<std::mutex> lock(sh_->m);
-        sh_->pending[path] = Job{true, std::string()};
+    Outcome o{path, job.remove, {}};
+    try {
+        o.result = job.remove ? remove_file_durable(path) : write_file_atomic(path, job.contents);
+    } catch (const std::exception& e) {
+        o.result = err(std::string("internal error: ") + e.what());
     }
-    sh_->cv.notify_all();
+    sh->finish(std::move(o));
 }
 
 std::vector<FileWriter::Outcome> FileWriter::outcomes() {
     std::lock_guard<std::mutex> lock(sh_->m);
-    std::vector<Outcome> out;
-    out.swap(sh_->done);
-    return out;
+    return std::exchange(sh_->done, {});
 }
 
-bool FileWriter::idle() const {
+Nanos FileWriter::unfinished_since(const std::string& path) const {
     std::lock_guard<std::mutex> lock(sh_->m);
-    return sh_->pending.empty() && !sh_->busy;
-}
-
-bool FileWriter::wait_idle(Nanos max) const {
-    Nanos until = monotonic_ns() + max;
-    while (!idle()) {
-        if (monotonic_ns() >= until) return false;
-        usleep(10000);
-    }
-    return true;
-}
-
-void FileWriter::loop(std::shared_ptr<Shared> sh) {
-    set_thread_name("files");
-    std::unique_lock<std::mutex> lock(sh->m);
-    for (;;) {
-        sh->cv.wait(lock, [&] { return sh->stop || !sh->pending.empty(); });
-        if (sh->pending.empty()) return;
-        auto it = sh->pending.begin();
-        std::string path = it->first;
-        Job job = std::move(it->second);
-        sh->pending.erase(it);
-        sh->busy = true;
-        lock.unlock();
-        Outcome o;
-        o.path = path;
-        o.removed = job.remove;
-        try {
-            o.result = job.remove ? remove_file_durable(path) : write_file_atomic(path, job.contents);
-        } catch (const std::exception& e) {
-            o.result = err(std::string("internal error: ") + e.what());
-        } catch (...) {
-            o.result = err("internal error");
-        }
-        lock.lock();
-        sh->busy = false;
-        sh->done.push_back(std::move(o));
-    }
+    if (sh_->path == path) return sh_->since;
+    const auto waiting = sh_->pending.find(path);
+    return waiting == sh_->pending.end() ? 0 : waiting->second.since;
 }
 
 }

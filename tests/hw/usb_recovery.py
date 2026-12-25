@@ -26,7 +26,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "e2e"))
-from harness import Daemon, Failure, Receiver, check  # noqa: E402
+from harness import Daemon, Failure, Receiver, check, req  # noqa: E402
 
 DEV = "/sys/bus/usb/devices"
 HUB_DRIVER = "/sys/bus/usb/drivers/hub"
@@ -75,17 +75,6 @@ def restore(port, iface):
     return os.path.exists(os.path.join(DEV, port))
 
 
-_seq = [5000]
-
-
-def req(r, address, *args):
-    _seq[0] += 1
-    s = _seq[0]
-    m = r.mark()
-    r.send("/touch/request", s, address, *args)
-    return r.wait("/touch/reply", lambda x: x.args[0] == s, since=m).args[1:]
-
-
 def step(name, fn):
     started = time.time()
     try:
@@ -106,8 +95,6 @@ def main():
     if os.geteuid() != 0:
         print("run as root")
         return 2
-    if a.binary:
-        os.environ["TTO_BUILD"] = os.path.dirname(os.path.abspath(a.binary))
     port = find_port(a.usb)
     if not port:
         print("no USB device %s is set up: plug the touchscreen in" % a.usb)
@@ -133,7 +120,8 @@ def main():
             host, _, listen_port = a.listen.rpartition(":")
             r = Receiver(19494, target=(host, int(listen_port)))
         else:
-            d = Daemon("hw-usb", [{"id": dev, "usb": a.usb, "silence_ms": 0}])
+            d = Daemon("hw-usb", [{"id": dev, "usb": a.usb, "silence_ms": 0}], binary=os.path.abspath(a.binary) if a.binary else None)
+            print("testing %s" % d.proc.args[0], flush=True)
             r = Receiver(19494)
         r.keep_subscribed()
         resets = [0]

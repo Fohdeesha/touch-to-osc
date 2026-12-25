@@ -2,16 +2,22 @@
 
 #include "config/config.h"
 #include "input/probe.h"
+#include "tools/command_line.h"
 
 #include <string>
 #include <vector>
 
 namespace tto {
 
-int list_devices(const Config* cfg, const SysPaths& paths, bool all);
-int touch_to_find(const Config* cfg, const SysPaths& paths, int seconds);
-int dump_device(const Config& cfg, const std::string& id, const SysPaths& paths);
-int status_command(const Config& cfg, const std::string& if_silent = std::string());
-int send_command(const Config& cfg, const std::vector<std::string>& words, const std::string& if_silent = std::string());
+int check_config(const std::string& path);
+int list_screens(const CommandLine& line, const SysPaths& paths);
+int wait_for_a_touch(const Config* config, const SysPaths& paths, int seconds);
+int dump_touches(const CommandLine& line, const SysPaths& paths);
+int show_status(const CommandLine& line);
+int send_words(const CommandLine& line);
+
+std::vector<const NodeInfo*> screens_for(const Config& config, const std::vector<NodeInfo>& nodes);
+std::string block_for(const NodeInfo& n, const Config* config, const std::string& indent);
+std::string open_problem(int error);
 
 }

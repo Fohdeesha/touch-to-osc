@@ -1,13 +1,9 @@
 #include "core/budget.h"
 #include "core/start_guard.h"
 
-#include <doctest.h>
+#include "support.h"
 
-#include <cstdio>
 #include <cstdlib>
-#include <fstream>
-#include <string>
-#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace tto;
@@ -18,17 +14,6 @@ int lines_in(Budget& b, Nanos from, Nanos to, Nanos step) {
     int n = 0;
     for (Nanos t = from; t < to; t += step) n += b.take(t) ? 1 : 0;
     return n;
-}
-
-std::string temp_dir() {
-    char name[] = "/tmp/tto-guard-XXXXXX";
-    REQUIRE(mkdtemp(name) != nullptr);
-    return name;
-}
-
-std::string text_of(const std::string& path) {
-    std::ifstream in(path);
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
 }
@@ -77,6 +62,25 @@ TEST_CASE("what was left out is counted once") {
     CHECK(b.take_skipped() == 0);
 }
 
+TEST_CASE("a budget says how long until the next one goes through, and survives a restart of the process") {
+    Budget b(0, 2, 30 * kSec);
+    Nanos t = 100 * kSec;
+    CHECK(b.wait(t) == 0);
+    CHECK(b.take(t));
+    CHECK(b.take(t));
+    CHECK(b.wait(t) == 30 * kSec);
+    CHECK_FALSE(b.take(t + 10 * kSec));
+    CHECK(b.wait(t + 10 * kSec) / kMs == 20 * kSec / kMs);
+    Budget later(0, 2, 30 * kSec);
+    later.set(b.left());
+    CHECK_FALSE(later.take(t + 29 * kSec));
+    CHECK(later.take(t + 30 * kSec));
+    CHECK_FALSE(later.take(t + 31 * kSec));
+    Budget gap(5 * kSec, 9, kSec);
+    CHECK(gap.take(t));
+    CHECK(gap.wait(t + 2 * kSec) == 3 * kSec);
+}
+
 TEST_CASE("a start waits longer the more runs before it ended badly") {
     CHECK(start_hold(0) == 0);
     CHECK(start_hold(1) == 0);
@@ -90,52 +94,50 @@ TEST_CASE("a start waits longer the more runs before it ended badly") {
 }
 
 TEST_CASE("starts that did not last are counted in the runtime folder") {
-    std::string dir = temp_dir();
-    StartGuard g(dir);
-    REQUIRE(g.on());
+    TempDir dir;
+    const std::string file = dir.path + "/starts";
+    StartGuard g(dir.path);
     Nanos t = 1000 * kSec;
     CHECK(g.begin(t) == 0);
-    CHECK(text_of(g.file()) == "1 1000\n");
+    CHECK(slurp(file) == "1 1000\n");
     CHECK(g.begin(t + 2 * kSec) == 1);
     CHECK(g.begin(t + 5 * kSec) == 2);
-    CHECK(text_of(g.file()) == "3 1005\n");
+    CHECK(slurp(file) == "3 1005\n");
     SUBCASE("a run that lasted, or ended on purpose, starts the count again") {
         g.clear();
-        CHECK(access(g.file().c_str(), F_OK) != 0);
-        CHECK(g.begin(t + 6 * kSec) == 0);
+        CHECK(access(file.c_str(), F_OK) != 0);
+        CHECK(StartGuard(dir.path).begin(t + 6 * kSec) == 0);
+        g.clear();
+        CHECK(access(file.c_str(), F_OK) == 0);
     }
     SUBCASE("a count from long ago is not held against this start") {
         CHECK(g.begin(t + 5 * kSec + kStartMemory + kSec) == 0);
         CHECK(g.begin(t + 5 * kSec + kStartMemory + 2 * kSec) == 1);
     }
-    SUBCASE("a count from after now (another boot's clock) is not believed") {
-        CHECK(g.begin(t - 100 * kSec) == 0);
-    }
+    SUBCASE("a count from after now (another boot's clock) is not believed") { CHECK(g.begin(t - 100 * kSec) == 0); }
     SUBCASE("the count stops at a thousand") {
         for (int i = 0; i < 1100; ++i) g.begin(t + 6 * kSec);
         CHECK(g.begin(t + 6 * kSec) == 1000);
-        CHECK(text_of(g.file()) == "1000 1006\n");
+        CHECK(slurp(file) == "1000 1006\n");
     }
     SUBCASE("a file that is not a count is taken for none") {
-        std::ofstream(g.file()) << "garbage";
+        spill(file, "garbage");
         CHECK(g.begin(t + 6 * kSec) == 0);
-        std::ofstream(g.file()) << "-4 1006";
+        spill(file, "-4 1006");
         CHECK(g.begin(t + 7 * kSec) == 0);
-        std::ofstream(g.file()) << "2000000 1006";
+        spill(file, "2000000 1006");
         CHECK(g.begin(t + 7 * kSec) == 0);
     }
-    g.clear();
-    rmdir(dir.c_str());
 }
 
 TEST_CASE("without a runtime folder nothing is counted") {
     StartGuard off("");
-    CHECK_FALSE(off.on());
     CHECK(off.begin(1000 * kSec) == 0);
     CHECK(off.begin(1001 * kSec) == 0);
     off.clear();
     StartGuard relative("run/here");
-    CHECK_FALSE(relative.on());
+    CHECK(relative.begin(1000 * kSec) == 0);
+    CHECK(relative.begin(1001 * kSec) == 0);
     setenv("RUNTIME_DIRECTORY", "/run/one:/run/two", 1);
     CHECK(runtime_dir_from_env() == "/run/one");
     unsetenv("RUNTIME_DIRECTORY");

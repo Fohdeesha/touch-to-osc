@@ -20,9 +20,7 @@ DeviceConfig dev(int rotation, const char* mirror = "") {
     DeviceConfig d;
     d.id = "t";
     d.rotation = rotation;
-    std::string m = mirror;
-    d.mirror_x = m.find('x') != std::string::npos;
-    d.mirror_y = m.find('y') != std::string::npos;
+    d.mirror = mirror;
     return d;
 }
 
@@ -128,11 +126,17 @@ TEST_CASE("a calibration fit recovers the numbers that line the touches up, and 
     REQUIRE(off);
     CHECK(off->worst > 0.04);
     CHECK(off->worst_at == 2);
+    CHECK(off->worst_mm(pts, 1000, 1000) == doctest::Approx(off->worst * 1000));
+    CHECK(off->worst_mm(pts, 1000, 1) > off->worst_mm(pts, 1, 1000));
+    CHECK(off->worst_mm(pts, 0, 0) == -1);
     CHECK_FALSE(fit_calibration({{0.1, 0.1, 0.1, 0.1}, {0.9, 0.9, 0.9, 0.9}}));
     auto line = fit_calibration({{0.1, 0.1, 0.1, 0.1}, {0.5, 0.5, 0.5, 0.5}, {0.9, 0.9, 0.9, 0.9}});
     REQUIRE_FALSE(line);
     CHECK(line.error().find("lie on one line") != std::string::npos);
-    std::vector<CalPoint> many(17, CalPoint{0.5, 0.5, 0.5, 0.5});
+    std::vector<CalPoint> many;
+    for (size_t i = 0; i < kMaxCalPoints; ++i) many.push_back({double(i % 4) / 3, double(i / 4) / 3, double(i % 4) / 3, double(i / 4) / 3});
+    CHECK(fit_calibration(many));
+    many.push_back({0.5, 0.5, 0.5, 0.5});
     CHECK_FALSE(fit_calibration(many));
 }
 

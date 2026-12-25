@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(touch-to-osc VERSION 0.8.0 LANGUAGES CXX)
+project(touch-to-osc VERSION 0.9.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -48,7 +48,7 @@ target_include_directories(tto_thirdparty SYSTEM INTERFACE third_party/tomlplusp
 target_compile_definitions(tto_thirdparty INTERFACE TOML_HEADER_ONLY=1 TOML_EXCEPTIONS=1)
 
 file(GLOB TTO_CORE_SOURCES CONFIGURE_DEPENDS
-  src/core/*.cpp src/osc/*.cpp src/config/*.cpp src/input/*.cpp src/control/*.cpp src/tools/*.cpp)
+  src/core/*.cpp src/osc/*.cpp src/config/*.cpp src/input/*.cpp src/usb/*.cpp src/control/*.cpp src/tools/*.cpp)
 add_library(tto_core STATIC ${TTO_CORE_SOURCES})
 target_include_directories(tto_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
 target_compile_options(tto_core PRIVATE ${TTO_WARNINGS} ${TTO_HARDENING})
